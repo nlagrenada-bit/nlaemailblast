@@ -83,11 +83,14 @@ function toItem(game, row, found) {
   const when = get('time') ?? get('date');
 
   return {
-    id: game.key,
+    // One id per draw, not per game, so several draws of the same game can sit in the ticker together
+    id: drawNumber ? `${game.key}-${drawNumber}` : game.key,
     title: game.title,
     badges: numbers.map(String),
     meta: {
       color: game.color,
+      // Lets the board keep the newest draw per game while the ticker keeps them all
+      game: game.key,
       ...(drawNumber ? { draw: String(drawNumber) } : {}),
       ...(period ? { slot: String(period) } : {}),
       ...(bonus ? { bonus: String(bonus) } : {}),
@@ -99,26 +102,54 @@ function toItem(game, row, found) {
   };
 }
 
-/** The newest result for each game. Sorting happens here, not in the query, so no column name can break it. */
+/**
+ * How recent a draw is. The draw DATE comes first, then the draw NUMBER, which counts up per game and is the
+ * only thing that reliably orders several draws on the same day.
+ *
+ * A created_at or inserted_at is deliberately NOT used for this: the 2018 to 2026 archive was bulk loaded, so
+ * those timestamps say when a row was imported, not when the draw happened. Sorting by them scrambles the
+ * board. A real draw time is used only to break a tie that date and number cannot.
+ */
+function recency(row, found) {
+  const date = String(row[found.date] ?? '').slice(0, 10);
+  const number = Number(String(row[found.drawNumber] ?? '').replace(/[^0-9]/g, '')) || 0;
+  const time = found.time ? new Date(row[found.time] ?? 0).getTime() || 0 : 0;
+  return { date, number, time };
+}
+
+/** Later of the two, by date, then draw number, then any real draw time. */
+function isLater(a, b) {
+  if (a.date !== b.date) return a.date > b.date;
+  if (a.number !== b.number) return a.number > b.number;
+  return a.time > b.time;
+}
+
+/**
+ * Every draw from the most recent day, newest first. The DSignz board keeps the newest of each game, and the
+ * ticker reads the lot, which is how one push gives a current board and a recap of the day.
+ */
 async function buildItems(supabase, found) {
-  const order = found.time ?? found.date;
+  // Ordered by date in the query only to keep the fetch small; the real ordering is done below
   let query = supabase.from(VIEW).select('*');
-  if (order) query = query.order(order, { ascending: false });
-  // Enough rows to hold the newest of every game several times over, whatever order they come in
+  if (found.date) query = query.order(found.date, { ascending: false });
   const { data, error } = await query.limit(400);
   if (error) throw new Error(`Reading ${VIEW}: ${error.message}`);
 
-  const newestFor = new Map();
+  const rows = [];
   for (const row of data ?? []) {
     const key = squash(row[found.game]);
     const game = GAMES.find((g) => squash(g.key) === key || squash(g.title) === key);
-    if (!game) continue;
-    const stamp = new Date(row[found.time] ?? row[found.date] ?? 0).getTime() || 0;
-    const held = newestFor.get(game.key);
-    if (!held || stamp > held.stamp) newestFor.set(game.key, { row, stamp });
+    if (game) rows.push({ game, row, when: recency(row, found) });
   }
-  // Kept in the order of GAMES, so the board does not reshuffle itself between pushes
-  return GAMES.filter((g) => newestFor.has(g.key)).map((g) => toItem(g, newestFor.get(g.key).row, found));
+  if (!rows.length) return [];
+
+  // The latest day that has any results, so a quiet Sunday still shows Saturday rather than nothing
+  const latestDay = rows.reduce((best, r) => (r.when.date > best ? r.when.date : best), '');
+  const today = rows.filter((r) => r.when.date === latestDay);
+
+  // Newest first: the board takes the first of each game, the ticker recaps them all in order
+  today.sort((a, b) => (isLater(a.when, b.when) ? -1 : isLater(b.when, a.when) ? 1 : 0));
+  return today.map(({ game, row }) => toItem(game, row, found));
 }
 
 /**
