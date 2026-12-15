@@ -21,8 +21,8 @@ const VIEW = 'public_results';
 const GAMES = [
   { key: 'super6',  title: 'Super 6',      color: '#E3079A' },
   { key: 'lotto',   title: 'Lotto',        color: '#22C3E6' },
-  { key: 'playway', title: 'Play Way',     color: '#7A5BFF' },
   { key: 'cashpop', title: 'Cash Pop',     color: '#FFC23F' },
+  { key: 'playway', title: 'Play Way',     color: '#7A5BFF' },
   { key: 'pick3',   title: 'Daily Pick 3', color: '#5FD98C' },
   { key: 'cash4',   title: 'Daily Cash 4', color: '#FF6A3D' },
 ];
