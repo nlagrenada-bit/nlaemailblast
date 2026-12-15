@@ -80,7 +80,7 @@ export async function handler() {
   }
 
   try {
-    const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
+    const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
     const items = await buildItems(supabase);
     if (!items.length) return { statusCode: 200, body: 'No results to send' };
 
