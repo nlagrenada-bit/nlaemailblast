@@ -60,6 +60,9 @@ async function rememberJackpot(admin, game, drawNo, amount) {
  *                answer at all ("The blast could not be started"). Anything not
  *                done by the deadline is reported so a second press finishes it.
  * opts.force     resend everything, even draws the sites already hold.
+ * opts.patient   background run: wait longer for a slow site (see hexiveWebhook).
+ *
+ * `passing` in the answer counts failures worth trying again shortly.
  */
 export async function publishDay(admin, drawDate, opts = {}) {
   const deadline = opts.deadline || Infinity;
@@ -78,7 +81,7 @@ export async function publishDay(admin, drawDate, opts = {}) {
                    : before(pushJackpot(game, jp, { jackpotWon: won }), deadline,
                        { ok: false, error: 'not sent yet (time limit reached). Press update again to finish' }),
         skipWp ? Promise.resolve({ ok: true, note: 'already on the site' })
-               : before(pushHexiveJackpot(game, jp), deadline,
+               : before(pushHexiveJackpot(game, jp, { patient: opts.patient }), deadline,
                    { ok: false, error: 'not sent yet (time limit reached). Press update again to finish' }),
       ]);
       if (wordpress?.ok && !skipWp) await rememberJackpot(admin, game, row.draw_no, jp);
@@ -90,7 +93,7 @@ export async function publishDay(admin, drawDate, opts = {}) {
   // Results and jackpots go out at the same time; they use different endpoints.
   const [website, jackpots] = await Promise.all([
     pushResultsEverywhere({ date: drawDate, daily, cashPops, lotto, super6 },
-      { deadline, force: opts.force, admin }),
+      { deadline, force: opts.force, admin, patient: opts.patient }),
     jackpotJob,
   ]);
 
@@ -106,6 +109,7 @@ export async function publishDay(admin, drawDate, opts = {}) {
     sent: website?.sent ?? 0,
     unchanged: website?.unchanged ?? 0,
     failed: (website?.failed ?? 0) + jackpotFailures.length,
+    passing: (website?.passing ?? 0) + jackpots.filter((j) => j.wordpress?.passing).length,
     incomplete: website?.incomplete || [],
     errors: [...(website?.errors || []), ...jackpotFailures],
     skipped: website?.skipped || [],

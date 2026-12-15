@@ -15,7 +15,7 @@ import { pushResultsToHexive } from './hexiveWebhook.mjs';
 export async function pushResultsEverywhere(doc, opts = {}) {
   const [omp, wp] = await Promise.allSettled([
     pushResultsToWebsite(doc, { deadline: opts.deadline, force: opts.force }),
-    pushResultsToHexive(doc, { deadline: opts.deadline, force: opts.force, admin: opts.admin }),
+    pushResultsToHexive(doc, { deadline: opts.deadline, force: opts.force, admin: opts.admin, patient: opts.patient }),
   ]);
 
   const unwrap = (r, name) =>
@@ -48,5 +48,7 @@ export async function pushResultsEverywhere(doc, opts = {}) {
   }
 
   const unchanged = Object.values(targets).reduce((n, t) => n + (t.unchanged || 0), 0);
-  return { sent, failed, skipped: notConfigured, incomplete, errors, targets, unchanged };
+  // Failures that may succeed if tried again shortly (slow or busy site).
+  const passing = Object.values(targets).reduce((n, t) => n + (t.failed || []).filter((f) => f.passing).length, 0);
+  return { sent, failed, skipped: notConfigured, incomplete, errors, targets, unchanged, passing };
 }

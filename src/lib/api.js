@@ -227,7 +227,11 @@ export function watchBlastRun(runId, onProgress, intervalMs = 5000) {
       const { data, error } = await supabase.from('blast_runs').select('*').eq('id', runId).single();
       if (error) return;   // transient — try again next tick
       onProgress?.(data);
-      if (data.status === 'complete' || data.status === 'failed') {
+      // The email can finish while the websites are still being retried. Keep
+      // watching (10 minutes at most) so the panel ends on the real outcome.
+      const retrying = /^Trying again automatically/.test(data.website_note || '')
+        && Date.now() - new Date(data.finished_at || Date.now()).getTime() < 600_000;
+      if (data.status === 'failed' || (data.status === 'complete' && !retrying)) {
         clearInterval(timer);
         if (data.status === 'failed') reject(new Error(data.error_message || 'The send failed.'));
         else resolve(data);

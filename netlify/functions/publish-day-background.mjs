@@ -21,11 +21,17 @@
 import { createClient } from '@supabase/supabase-js';
 import { publishDay } from './lib/publishDay.mjs';
 
+const RETRYING = 'Trying again automatically';
+// About five minutes in all, well inside the 15 a background function may run.
+const RETRY_WAITS_MS = (process.env.PUBLISH_RETRY_WAITS_MS || '15000,40000,60000,60000')
+  .split(',').map(Number).filter((n) => n >= 0);
+
 export default async (request) => {
   let runId = null;
   let admin = null;
+  let emailToo = false;
   try {
-    await run(request, (id, a) => { runId = id; admin = a; });
+    await run(request, (id, a, e) => { runId = id; admin = a; emailToo = e; });
   } catch (e) {
     // Never leave the app waiting on a run that died: record why, and finish it.
     console.error('publish-day-background failed', e);
@@ -34,7 +40,9 @@ export default async (request) => {
         website_sent: 0, website_failed: 1,
         website_note: `The background publish stopped with an error: ${String(e?.message || e).slice(0, 300)}`,
         website_done_at: new Date().toISOString(),
-        status: 'complete', finished_at: new Date().toISOString(),
+        // With an email still to go, leave the status alone: marking the run
+        // complete would stop the email. blast-resume restarts it if needed.
+        ...(emailToo ? {} : { status: 'complete', finished_at: new Date().toISOString() }),
       }).eq('id', runId).then(() => {}, () => {});
     }
   }
@@ -48,7 +56,7 @@ async function run(request, register) {
 
   const admin = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY,
     { auth: { persistSession: false } });
-  register(runId, admin);
+  register(runId, admin, thenEmail);
 
   const { data: run, error: readErr } = await admin.from('blast_runs')
     .select('id, status, draw_date, website_done_at').eq('id', runId).single();
@@ -60,37 +68,59 @@ async function run(request, register) {
   // mark never appears, send-blast does the push itself instead.
   await admin.from('blast_runs').update({ website_note: 'Started in the background.' }).eq('id', runId);
   console.log(`publish-day-background: run ${runId} ${drawDate} started`);
-  let website;
-  try {
-    website = await publishDay(admin, drawDate, { force });
-  } catch (e) {
-    website = { sent: 0, failed: 1, unchanged: 0, errors: [e.message], incomplete: [] };
-  }
 
-  const note = [
-    ...(website?.incomplete || []).map((x) => `Not sent: ${x}`),
-    ...(website?.errors || []),
-  ].join(' | ') || null;
-
-  const update = {
-    website_sent: website?.sent ?? 0,
-    website_failed: website?.failed ?? 0,
-    website_note: note,
-    website_done_at: new Date().toISOString(),
+  const attempt = async (opts) => {
+    try { return await publishDay(admin, drawDate, { ...opts, patient: true }); }
+    catch (e) { return { sent: 0, failed: 1, unchanged: 0, passing: 0, errors: [e.message], incomplete: [] }; }
   };
-  // Column added by 13_background_publish.sql; tolerate it being absent.
-  const { error } = await admin.from('blast_runs')
-    .update({ ...update, website_unchanged: website?.unchanged ?? 0 }).eq('id', runId);
-  if (error) await admin.from('blast_runs').update(update).eq('id', runId);
+  // `retrying` keeps the wording the progress panel looks for (src/lib/api.js).
+  const record = async (w, retrying) => {
+    const note = [
+      ...(retrying ? [RETRYING] : []),
+      ...(w.incomplete || []).map((x) => `Not sent: ${x}`),
+      ...(w.errors || []),
+    ].join(' | ') || null;
+    const update = {
+      website_sent: w.sent ?? 0,
+      website_failed: w.failed ?? 0,
+      website_note: note,
+      website_done_at: new Date().toISOString(),
+    };
+    // Column added by 13_background_publish.sql; tolerate it being absent.
+    const { error } = await admin.from('blast_runs')
+      .update({ ...update, website_unchanged: w.unchanged ?? 0 }).eq('id', runId);
+    if (error) await admin.from('blast_runs').update(update).eq('id', runId);
+  };
+
+  let website = await attempt({ force });
+  await record(website, website.passing > 0);
+
+  // The email never waits for the retries: media houses get it on time.
+  if (thenEmail) await startEmail(request, runId, drawDate);
+
+  /* AUTOMATIC RETRIES.
+     WordPress is sometimes too slow to answer. Results used to stay
+     unpublished until someone pressed send a second time. Now the same push
+     is repeated here. Only draws the sites do not hold yet are sent. */
+  const first = website;
+  let sentSoFar = website.sent ?? 0;
+  for (let i = 0; i < RETRY_WAITS_MS.length && website.passing > 0; i++) {
+    await new Promise((r) => setTimeout(r, RETRY_WAITS_MS[i]));
+    const again = await attempt({ force });   // without force, skips what got through
+    sentSoFar = force ? (again.sent ?? 0) : sentSoFar + (again.sent ?? 0);
+    website = { ...again, sent: sentSoFar, unchanged: first.unchanged ?? 0 };
+    console.log(`publish-day-background: run ${runId} retry ${i + 1}: ${again.sent} sent, ${again.failed} failed`);
+    await record(website, website.passing > 0 && i < RETRY_WAITS_MS.length - 1);
+  }
 
   if (!thenEmail) {
     await admin.from('blast_runs').update({
       status: 'complete', finished_at: new Date().toISOString(),
     }).eq('id', runId);
-    return;
   }
+}
 
-  // Websites done: now the email, exactly as send-blast would have started it.
+async function startEmail(request, runId, drawDate) {
   const base = process.env.URL || new URL(request.url).origin;
   try {
     await fetch(`${base}/api/send-blast-slice`, {
