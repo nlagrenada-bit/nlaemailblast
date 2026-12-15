@@ -31,6 +31,10 @@ export default async (request) => {
   if (request.method !== 'POST') return json({ error: 'Use POST.' }, 405);
 
   const auth = await requireStaff(request);
+
+  // Update the DSignz screens. Wrapped so a signage problem can never fail a blast.
+await fetch(`${process.env.URL}/.netlify/functions/push-to-dsignz`)
+  .catch((e) => console.warn('DSignz update skipped:', e.message));
   if (auth.error) return json({ error: auth.error }, auth.status);
   if (!['approver', 'admin'].includes(auth.staff.role)) {
     return json({ error: 'Only an approver or admin can send a blast.' }, 403);
