@@ -15,6 +15,10 @@
 import { createClient } from '@supabase/supabase-js';
 
 const VIEW = 'public_results';
+/** Draw days of results sent each time (DSignz keeps the history itself) */
+const HISTORY_DAYS = 4;
+/** DSignz accepts up to 100 results in one update */
+const MAX_ITEMS = 95;
 
 // Each game, with the name and colour the board should use. The key is matched against the view's game
 // column without regard to case, dashes or underscores, so super6, super_6 and SUPER-6 all match.
@@ -128,6 +132,8 @@ function toItem(game, row, found) {
       ...(bonus ? { bonus: String(bonus) } : {}),
       ...(multiplier ? { multiplier: String(multiplier) } : {}),
       ...(shortDate(get('date')) ? { date_short: shortDate(get('date')) } : {}),
+      // The draw date as YYYY-MM-DD, so DSignz files the result under the right day whatever the time zone
+      ...(/^\d{4}-\d{2}-\d{2}/.test(String(get('date') ?? '')) ? { date: String(get('date')).slice(0, 10) } : {}),
     },
     ...(money(jackpot) ? { values: [{ label: 'Estimated jackpot', value: money(jackpot) }] } : {}),
     ...(when && !Number.isNaN(new Date(when).getTime()) ? { timestamp: new Date(when).toISOString() } : {}),
@@ -183,12 +189,22 @@ async function buildItems(supabase, found) {
     const held = latestOf.get(r.game.key);
     if (!held || isLater(r.when, held.when)) latestOf.set(r.game.key, r);
   }
-  const latestDay = rows.reduce((best, r) => (r.when.date > best ? r.when.date : best), '');
+  // Every draw from the last few draw days, plus the latest of every game however old (Super 6 draws twice a
+  // week). DSignz keeps its own history from these, which feeds its Past results view, so a few days at a time
+  // is plenty, and it stays under the 100 results DSignz accepts in one update.
+  const days = [...new Set(rows.map((r) => r.when.date).filter(Boolean))].sort().reverse().slice(0, HISTORY_DAYS);
   const chosen = new Map();
-  for (const r of rows.filter((x) => x.when.date === latestDay)) chosen.set(`${r.game.key}|${r.when.number}|${r.when.date}`, r);
   for (const r of latestOf.values()) chosen.set(`${r.game.key}|${r.when.number}|${r.when.date}`, r);
+  for (const r of rows.filter((x) => days.includes(x.when.date))) chosen.set(`${r.game.key}|${r.when.number}|${r.when.date}`, r);
 
   const ordered = [...chosen.values()].sort((a, b) => (isLater(a.when, b.when) ? -1 : isLater(b.when, a.when) ? 1 : 0));
+  // Never more than DSignz takes; the latest of every game is always kept, the oldest history goes first
+  const latest = new Set(latestOf.values());
+  while (ordered.length > MAX_ITEMS) {
+    const i = ordered.map((r) => latest.has(r)).lastIndexOf(false);
+    if (i < 0) break;
+    ordered.splice(i, 1);
+  }
   return {
     items: ordered.map(({ game, row }) => toItem(game, row, found)),
     missing: GAMES.filter((g) => !latestOf.has(g.key)).map((g) => g.title),
